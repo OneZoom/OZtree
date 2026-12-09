@@ -1494,6 +1494,31 @@ def pp_read_raw_body(body):
     return raw_body
 
 
+def pp_parse_ipn_body(raw_body):
+    """
+    Parse the raw (url-encoded) body of a PayPal IPN into a Storage of variables.
+
+    PayPal percent-encodes values in the charset given by the IPN's own "charset"
+    field (windows-1252 by default, unless changed in the PayPal account settings),
+    whereas web2py's request.post_vars always decodes them as UTF-8, turning
+    e.g. "Ren%E9e" into "Ren\ufffde". As with web2py, a repeated variable becomes a list.
+    """
+    import codecs
+    from urllib.parse import parse_qs
+    from gluon.storage import Storage
+
+    text = raw_body.decode('ascii', errors='replace')  # Should be all percent-encoded
+    charset = parse_qs(text).get('charset', ['utf-8'])[0]
+    try:
+        codecs.lookup(charset)
+    except LookupError:
+        charset = 'utf-8'
+    return Storage({
+        k: v[0] if len(v) == 1 else v
+        for k, v in parse_qs(text, keep_blank_values=True, encoding=charset, errors='replace').items()
+    })
+
+
 class PayPalIPNIgnored(Exception):
     """
     A genuine IPN that doesn't represent a completed payment (e.g. Pending, Refunded).
@@ -1591,9 +1616,10 @@ def pp_process_post():
         if paypal_resp != 'VERIFIED':
             raise ValueError("Invalid IPN response: %s" % paypal_resp)
 
-        # Only trust variables from the body PayPal just verified, not request.vars,
-        # which would also include (unverified) query-string parameters.
-        ipn_vars = request.post_vars
+        # Only trust variables from the exact body PayPal just verified, not request.vars,
+        # which would also include (unverified) query-string parameters. Parse it ourselves
+        # rather than use request.post_vars, to respect the IPN's charset.
+        ipn_vars = pp_parse_ipn_body(raw_body)
         payment = pp_ipn_payment_details(ipn_vars)
 
         # Decide whether to use basket mode or OTT mode
@@ -1672,7 +1698,7 @@ def pp_process_post():
     if err:
         raise HTTP(400, err) #should flag up to PP that there is a problem with this transaction
     else:
-        return(dict(vars=request.post_vars, args=request.args))
+        return(dict(vars=ipn_vars, args=request.args))
 
 
 def pp_save_debug_file(error_dir, err, ignored=None):
@@ -1695,14 +1721,15 @@ def pp_save_debug_file(error_dir, err, ignored=None):
                 '_'.join(request.args),
                 int(round(time.time() * 1000)))),
             "w") as json_file:
+        raw_body = pp_read_raw_body(request.body)
         out = {}
         try:
-            out.update(request.post_vars)
+            out.update(pp_parse_ipn_body(raw_body))
         except Exception as e:
-            out['__oz_post_vars_error'] = str(e)
+            out['__oz_parse_error'] = str(e)
         if request.get_vars:
             out['__get_vars'] = dict(request.get_vars)
-        out['__request_body'] = pp_read_raw_body(request.body).decode('utf-8', errors='replace')
+        out['__request_body'] = raw_body.decode('utf-8', errors='replace')
         if ignored:
             out['__oz_ignored'] = str(ignored)
         if err:

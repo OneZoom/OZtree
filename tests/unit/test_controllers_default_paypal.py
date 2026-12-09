@@ -342,12 +342,53 @@ class ControllersDefaultPayPal(unittest.TestCase):
 
     def test_missing_parsed_post_vars(self):
         """
-        If no POST vars can be parsed (the original production symptom), fail rather
+        If no vars can be parsed (the original production symptom), fail rather
         than mark the reservation with NULL payment details
         """
-        def empty_post_vars(req):
-            req._post_vars = Storage()
-        self.assert_fails_unchanged(ipn_body(), pre_request=empty_post_vars)
+        self.assert_fails_unchanged(b'')
+        self.assert_fails_unchanged(b'garbage')
+
+    def test_web2py_post_vars_not_used(self):
+        """We parse the verified body ourselves, so web2py's post_vars don't matter"""
+        r = self.ott_reservation()
+        body = ipn_body()
+
+        def meddle(req):
+            req._post_vars = Storage(txn_id='UTFAKE', mc_gross='0.01')
+        out, urlopen = self.ipn([str(r.OTT_ID)], body, pre_request=meddle)
+        self.assertNotIsInstance(out, HTTP, out)
+        self.assertEqual(self.get_row(r).PP_transaction_code, body_var(body, 'txn_id'))
+
+    def test_ipn_charset(self):
+        """Values are decoded using the charset PayPal declares in the IPN"""
+        for charset, first_name, city in (
+            ('windows-1252', 'Ren%E9e', 'K%F6ln'),
+            ('UTF-8', 'Ren%C3%A9e', 'K%C3%B6ln'),
+            ('ISO-8859-1', 'Ren%E9e', 'K%F6ln'),
+        ):
+            with self.subTest(charset):
+                r = self.ott_reservation()
+                # NB: ipn_body() quotes overrides, so splice raw percent-encoded values in
+                body = ipn_body(charset=charset).replace(
+                    b'first_name=Bett%C3%BF', b'first_name=' + first_name.encode('ascii')
+                ).replace(b'address_city=Oxford', b'address_city=' + city.encode('ascii'))
+                out, urlopen = self.ipn([str(r.OTT_ID)], body)
+                self.assertNotIsInstance(out, HTTP, out)
+                self.assertSentToPayPal(urlopen, body)
+                row = self.get_row(r)
+                self.assertEqual(row.PP_first_name, 'Ren\u00e9e')
+                self.assertEqual(row.PP_town, 'K\u00f6ln, Oxfordshire')
+
+    def test_parse_ipn_body(self):
+        parse = default.pp_parse_ipn_body
+        self.assertEqual(parse(b''), {})
+        self.assertEqual(parse(b'a=1&b=&c=x+y'), dict(a='1', b='', c='x y'))
+        self.assertEqual(parse(b'a=1&a=2'), dict(a=['1', '2']))
+        # No charset, or an unknown one: UTF-8
+        self.assertEqual(parse(b'n=Ren%C3%A9e'), dict(n='Ren\u00e9e'))
+        self.assertEqual(parse(b'charset=nonsense&n=Ren%C3%A9e')['n'], 'Ren\u00e9e')
+        # Undecodable bytes don't raise
+        self.assertEqual(parse(b'charset=UTF-8&n=Ren%E9e')['n'], 'Ren\ufffde')
 
     def test_missing_or_invalid_fields(self):
         cases = dict(
