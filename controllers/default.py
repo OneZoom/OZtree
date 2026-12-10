@@ -44,6 +44,14 @@ def get_paypal_url():
         return 'https://www.sandbox.paypal.com'
 
 
+def get_paypal_business():
+    """
+    The PayPal account (e-mail address) that sponsorship payments are made to.
+    IPNs for payments to any other account are rejected.
+    """
+    return myconf.get('paypal.business', None) or 'mail@onezoom.org'
+
+
 def get_paypal_notify_url(postfix=""):
     """Return a valid PayPal IPN url (i.e. the URL they poke when payment successful)"""
     try:
@@ -553,7 +561,7 @@ def sponsor_pay():
     # an OZ page, confirming payment: this is called an IPN. Details in pp_process_post.html
     redirect(get_paypal_url() + '/cgi-bin/webscr?' + urllib.parse.urlencode({
         "cmd": "_donations",
-        "business": 'mail@onezoom.org',
+        "business": get_paypal_business(),
         "item_name": "Donation to OneZoom (%s)" % result['species_name'],
         "item_number": "leaf sponsorship - %s" % result['species_name'],
         "return": URL("sponsor_thanks.html", scheme=True, host=True),
@@ -562,7 +570,7 @@ def sponsor_pay():
             form_reservation_code=result['form_reservation_code'],
         )),
         "notify_url": get_paypal_notify_url(result['OTT_ID']),
-        "amount": '{:.2f}'.format(result['user_paid']),
+        "amount": pp_amount_str(result['user_paid']),
         "currency_code": "GBP",
     }))
 
@@ -899,6 +907,7 @@ def sponsor_renew():
         most_recent_addr=most_recent_addr,  # NB: May be None if there's no reservations
         username=username,
         notify_url=notify_url,
+        paypal_business=get_paypal_business(),
         all_partner_data=all_partner_data,
         form=form,
         giftaid_recorded=giftaid_recorded,
@@ -1485,11 +1494,68 @@ def pp_read_raw_body(body):
     return raw_body
 
 
+def pp_parse_ipn_body(raw_body):
+    """
+    Parse the raw (url-encoded) body of a PayPal IPN into a Storage of variables.
+
+    PayPal percent-encodes values in the charset given by the IPN's own "charset"
+    field (windows-1252 by default, unless changed in the PayPal account settings),
+    whereas web2py's request.post_vars always decodes them as UTF-8, turning
+    e.g. "Ren%E9e" into "Ren\ufffde". As with web2py, a repeated variable becomes a list.
+    """
+    import codecs
+    from urllib.parse import parse_qs
+    from gluon.storage import Storage
+
+    text = raw_body.decode('ascii', errors='replace')  # Should be all percent-encoded
+    charset = parse_qs(text).get('charset', ['utf-8'])[0]
+    try:
+        codecs.lookup(charset)
+    except LookupError:
+        charset = 'utf-8'
+    return Storage({
+        k: v[0] if len(v) == 1 else v
+        for k, v in parse_qs(text, keep_blank_values=True, encoding=charset, errors='replace').items()
+    })
+
+
+class PayPalIPNIgnored(Exception):
+    """
+    A genuine IPN that we acknowledge to PayPal (so it isn't retried), but don't record:
+    e.g. Refunded / Reversed / Denied, or a repeat of a transaction we already recorded.
+    """
+    pass
+
+
+# IPN payment_status values that we record as a payment. Pending (e.g. an eCheck that
+# hasn't cleared) is recorded straight away, as it always has been: if we waited for the
+# Completed IPN (often days later), the unpaid reservation would expire in the meantime,
+# losing the sponsor's details or crediting the payment to a later reservation of the
+# same leaf. The later Completed IPN for the same txn_id is then acknowledged as a repeat.
+PP_RECORDED_STATUSES = ('Completed', 'Pending')
+
+
+def pp_amount_str(pounds):
+    """The amount string we send to PayPal for a donation of (pounds)"""
+    return '{:.2f}'.format(pounds)
+
+
+def pp_to_pence(amount):
+    """
+    Convert a decimal amount in pounds (e.g. a Decimal or the string "4.35") to an
+    integer number of pence, without float rounding (int(float("4.35") * 100) == 434)
+    """
+    import decimal
+    return int((decimal.Decimal(amount) * 100).to_integral_value(rounding=decimal.ROUND_HALF_UP))
+
+
 def pp_ipn_payment_details(ipn_vars):
     """
     Validate the payment fields of a PayPal IPN, as parsed from the (verified) POST body.
-    Raise ValueError if any required field is missing or invalid, so that we never
-    mark a reservation as paid with NULL payment details.
+    Raise ValueError if any required field is missing or invalid, or the payment wasn't
+    made to our PayPal account in GBP, so that we never mark a reservation as paid
+    with NULL or bogus payment details. Raise PayPalIPNIgnored if the IPN is valid but
+    isn't for a completed payment.
 
     Returns a dict containing the cleaned values of txn_id, payment_date,
     mc_gross (as a float) and mc_gross_pence (as an int).
@@ -1505,6 +1571,25 @@ def pp_ipn_payment_details(ipn_vars):
             raise ValueError("IPN field %s is missing, empty or repeated: %r" % (name, val))
         return val.strip()
 
+    # A VERIFIED IPN only proves that PayPal sent it, not that the money came to us:
+    # anyone can pay their own account, with notify_url pointing at our server.
+    # receiver_email is the recipient's primary e-mail, business is the address given
+    # in the payment form (which may be a secondary address of the same account).
+    our_business = get_paypal_business().strip().lower()
+    recipients = [ipn_vars.get(k) for k in ('receiver_email', 'business')]
+    if not any(isinstance(r, str) and r.strip().lower() == our_business for r in recipients):
+        raise ValueError("IPN payment was not made to %s: receiver_email=%r, business=%r" % (
+            our_business, *recipients))
+
+    if ipn_vars.get('mc_currency') != 'GBP':
+        raise ValueError("IPN payment is not in GBP: %r" % ipn_vars.get('mc_currency'))
+
+    # Refunded / Reversed / Denied etc. aren't payments we should record. NB: Check this
+    # before mc_gross, as refunds / reversals have a negative mc_gross
+    payment_status = ipn_vars.get('payment_status')
+    if payment_status not in PP_RECORDED_STATUSES:
+        raise PayPalIPNIgnored("Ignoring IPN with payment_status %r" % payment_status)
+
     txn_id = required_str('txn_id')
     payment_date = required_str('payment_date')
     mc_gross_str = required_str('mc_gross')
@@ -1519,8 +1604,7 @@ def pp_ipn_payment_details(ipn_vars):
         txn_id=txn_id,
         payment_date=payment_date,
         mc_gross=float(mc_gross),
-        # Avoid float rounding, e.g. int(float("4.35") * 100) == 434
-        mc_gross_pence=int((mc_gross * 100).to_integral_value(rounding=decimal.ROUND_HALF_UP)),
+        mc_gross_pence=pp_to_pence(mc_gross),
     )
 
 
@@ -1553,9 +1637,10 @@ def pp_process_post():
         if paypal_resp != 'VERIFIED':
             raise ValueError("Invalid IPN response: %s" % paypal_resp)
 
-        # Only trust variables from the body PayPal just verified, not request.vars,
-        # which would also include (unverified) query-string parameters.
-        ipn_vars = request.post_vars
+        # Only trust variables from the exact body PayPal just verified, not request.vars,
+        # which would also include (unverified) query-string parameters. Parse it ourselves
+        # rather than use request.post_vars, to respect the IPN's charset.
+        ipn_vars = pp_parse_ipn_body(raw_body)
         payment = pp_ipn_payment_details(ipn_vars)
 
         # Decide whether to use basket mode or OTT mode
@@ -1583,9 +1668,28 @@ def pp_process_post():
                                  (db.reservations.user_paid > 4.5)
                                 )
 
+            if db(
+                (db.reservations.OTT_ID == OTT_ID_Varin) &
+                (db.reservations.PP_transaction_code == payment['txn_id'])
+            ).count() > 0:
+                # A retry, or the Completed IPN following a Pending one we've already recorded
+                raise PayPalIPNIgnored("Transaction %s already recorded" % payment['txn_id'])
+
             #it must be the case that this row exists in the db and that it has at a minimum a
             # user_sponsor_name and a user_paid > £4.50
+            pledged = db(reservation_query).select(
+                db.reservations.id, db.reservations.reserve_time, db.reservations.user_paid).first()
+            if pledged is None:
+                raise NameError('No reservation for this OTT with a sponsor name and user_paid > 4.5')
+            # Compare with exactly the amount sponsor_pay() asked PayPal for
+            pledged_str = pp_amount_str(pledged.user_paid)
+            if payment['mc_gross_pence'] < pp_to_pence(pledged_str):
+                raise ValueError("Paid %s, less than the pledged %s" % (payment['mc_gross'], pledged_str))
             updated = db(reservation_query &
+                         # Only update the reservation (and pledge) we just checked the amount against
+                         (db.reservations.id == pledged.id) &
+                         (db.reservations.reserve_time == pledged.reserve_time) &
+                         (db.reservations.user_paid == pledged.user_paid) &
                          #check the fields we are about to update are null (if not, this could be malicious)
                          # JL: PayPal says that a replay from the server is something you should expect, so not necessarily true
                          (db.reservations.PP_first_name == None) &
@@ -1609,24 +1713,35 @@ def pp_process_post():
             if not updated:
                 raise NameError('No row updated: some details may already be filled out, or the OTT/name/paid may be invalid')
         err = None
+        ignored = None
+    except PayPalIPNIgnored as e:
+        err = None
+        ignored = e
+        import logging
+        logging.getLogger(__name__).warning("PayPal IPN %s not recorded: %s", '/'.join(request.args), e)
     except Exception as e:
         err = e
+        ignored = None
     debug_dir = myconf.get('paypal.save_to_tmp_file_dir', None)
     if debug_dir:
         # Failure to write debug info should not change the response we give to PayPal
         try:
-            pp_save_debug_file(debug_dir, err)
+            pp_save_debug_file(debug_dir, err, ignored)
         except Exception as e:
             import logging
             logging.getLogger(__name__).exception("Could not save PayPal debug file: %s", e)
     if err:
         raise HTTP(400, err) #should flag up to PP that there is a problem with this transaction
     else:
-        return(dict(vars=request.post_vars, args=request.args))
+        return(dict(vars=ipn_vars, args=request.args))
 
 
-def pp_save_debug_file(error_dir, err):
-    """Dump the parsed and raw PayPal IPN request (plus any error) to a JSON file in error_dir"""
+def pp_save_debug_file(error_dir, err, ignored=None):
+    """
+    Dump the parsed and raw PayPal IPN request (plus any error) to a JSON file in error_dir.
+    The filename is prefixed with PP_ERROR_ for errors, PP_IGNORED_ for IPNs we
+    deliberately didn't record (see PayPalIPNIgnored), and PP_ otherwise.
+    """
     import os
     import time
     import traceback
@@ -1636,19 +1751,22 @@ def pp_save_debug_file(error_dir, err):
         os.path.join(
             error_dir,
             "{}{}_paypal_OTT{}_{}.json".format(
-                "PP_" if err is None else "PP_ERROR_",
+                "PP_ERROR_" if err else "PP_IGNORED_" if ignored else "PP_",
                 "".join([char if char.isalnum() else "_" for char in (request.env.http_host or "")]),
                 '_'.join(request.args),
                 int(round(time.time() * 1000)))),
             "w") as json_file:
+        raw_body = pp_read_raw_body(request.body)
         out = {}
         try:
-            out.update(request.post_vars)
+            out.update(pp_parse_ipn_body(raw_body))
         except Exception as e:
-            out['__oz_post_vars_error'] = str(e)
+            out['__oz_parse_error'] = str(e)
         if request.get_vars:
             out['__get_vars'] = dict(request.get_vars)
-        out['__request_body'] = pp_read_raw_body(request.body).decode('utf-8', errors='replace')
+        out['__request_body'] = raw_body.decode('utf-8', errors='replace')
+        if ignored:
+            out['__oz_ignored'] = str(ignored)
         if err:
             out['__oz_error'] = str(err)
             out['__oz_traceback'] = traceback.format_exception(None, err, err.__traceback__)

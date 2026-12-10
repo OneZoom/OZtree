@@ -5,6 +5,7 @@ Tests for the PayPal IPN handler, default/pp_process_post
 
 The outgoing request to PayPal is always mocked: these tests never contact PayPal.
 """
+import datetime
 import glob
 import json
 import os.path
@@ -67,6 +68,7 @@ def ipn_body(**overrides):
         ('last_name', 'Unittest'),
         ('address_state', 'Oxfordshire'),
         ('receiver_email', 'mail%40onezoom.org'),
+        ('business', 'mail%40onezoom.org'),
         ('txn_type', 'web_accept'),
         ('mc_currency', 'GBP'),
         ('residence_country', 'GB'),
@@ -105,16 +107,24 @@ class ControllersDefaultPayPal(unittest.TestCase):
         util.set_reservation_time_limit_mins(0)
         self.tmp_dir = None
         self.used_otts = set()
-        util.set_appconfig('paypal', 'save_to_tmp_file_dir', None)
+        # Don't depend on (or clobber) whatever the local appconfig.ini has
+        self.override_appconfig('paypal', 'business', 'mail@onezoom.org')
+        self.override_appconfig('paypal', 'save_to_tmp_file_dir', None)
 
     def tearDown(self):
         util.clear_unittest_sponsors()
-        util.set_appconfig('paypal', 'save_to_tmp_file_dir', None)
         if self.tmp_dir:
             shutil.rmtree(self.tmp_dir)
         current.db.rollback()
 
     # ---------- helpers
+
+    def override_appconfig(self, section, key, val):
+        """Set appconfig (section).(key) = (val) for the duration of this test"""
+        myconf = current.globalenv['myconf']
+        orig = (dict.get(myconf, section) or {}).get(key)
+        util.set_appconfig(section, key, val)
+        self.addCleanup(util.set_appconfig, section, key, orig)
 
     def unused_ott(self):
         """An unsponsored OTT not already used in this test"""
@@ -260,10 +270,10 @@ class ControllersDefaultPayPal(unittest.TestCase):
         self.assertEqual(row.PP_e_mail, 'betty@paypal.unittest.example.com')
         self.assertIsNotNone(row.sponsorship_ends)
 
-        # A replay of the same IPN doesn't succeed in the legacy path, and doesn't change anything
+        # A replay of the same IPN is acknowledged (so PayPal stops retrying), but changes nothing
         before = self.snapshot(r)
         out, urlopen = self.ipn([str(r.OTT_ID)], body)
-        self.assertIPNFailed(out)
+        self.assertNotIsInstance(out, HTTP, out)
         self.assertEqual(self.snapshot(r), before)
 
     def test_basket_verified_ipn(self):
@@ -341,12 +351,53 @@ class ControllersDefaultPayPal(unittest.TestCase):
 
     def test_missing_parsed_post_vars(self):
         """
-        If no POST vars can be parsed (the original production symptom), fail rather
+        If no vars can be parsed (the original production symptom), fail rather
         than mark the reservation with NULL payment details
         """
-        def empty_post_vars(req):
-            req._post_vars = Storage()
-        self.assert_fails_unchanged(ipn_body(), pre_request=empty_post_vars)
+        self.assert_fails_unchanged(b'')
+        self.assert_fails_unchanged(b'garbage')
+
+    def test_web2py_post_vars_not_used(self):
+        """We parse the verified body ourselves, so web2py's post_vars don't matter"""
+        r = self.ott_reservation()
+        body = ipn_body()
+
+        def meddle(req):
+            req._post_vars = Storage(txn_id='UTFAKE', mc_gross='0.01')
+        out, urlopen = self.ipn([str(r.OTT_ID)], body, pre_request=meddle)
+        self.assertNotIsInstance(out, HTTP, out)
+        self.assertEqual(self.get_row(r).PP_transaction_code, body_var(body, 'txn_id'))
+
+    def test_ipn_charset(self):
+        """Values are decoded using the charset PayPal declares in the IPN"""
+        for charset, first_name, city in (
+            ('windows-1252', 'Ren%E9e', 'K%F6ln'),
+            ('UTF-8', 'Ren%C3%A9e', 'K%C3%B6ln'),
+            ('ISO-8859-1', 'Ren%E9e', 'K%F6ln'),
+        ):
+            with self.subTest(charset):
+                r = self.ott_reservation()
+                # NB: ipn_body() quotes overrides, so splice raw percent-encoded values in
+                body = ipn_body(charset=charset).replace(
+                    b'first_name=Bett%C3%BF', b'first_name=' + first_name.encode('ascii')
+                ).replace(b'address_city=Oxford', b'address_city=' + city.encode('ascii'))
+                out, urlopen = self.ipn([str(r.OTT_ID)], body)
+                self.assertNotIsInstance(out, HTTP, out)
+                self.assertSentToPayPal(urlopen, body)
+                row = self.get_row(r)
+                self.assertEqual(row.PP_first_name, 'Ren\u00e9e')
+                self.assertEqual(row.PP_town, 'K\u00f6ln, Oxfordshire')
+
+    def test_parse_ipn_body(self):
+        parse = default.pp_parse_ipn_body
+        self.assertEqual(parse(b''), {})
+        self.assertEqual(parse(b'a=1&b=&c=x+y'), dict(a='1', b='', c='x y'))
+        self.assertEqual(parse(b'a=1&a=2'), dict(a=['1', '2']))
+        # No charset, or an unknown one: UTF-8
+        self.assertEqual(parse(b'n=Ren%C3%A9e'), dict(n='Ren\u00e9e'))
+        self.assertEqual(parse(b'charset=nonsense&n=Ren%C3%A9e')['n'], 'Ren\u00e9e')
+        # Undecodable bytes don't raise
+        self.assertEqual(parse(b'charset=UTF-8&n=Ren%E9e')['n'], 'Ren\ufffde')
 
     def test_missing_or_invalid_fields(self):
         cases = dict(
@@ -393,7 +444,7 @@ class ControllersDefaultPayPal(unittest.TestCase):
 
     def test_debug_file(self):
         self.tmp_dir = tempfile.mkdtemp()
-        util.set_appconfig('paypal', 'save_to_tmp_file_dir', self.tmp_dir)
+        self.override_appconfig('paypal', 'save_to_tmp_file_dir', self.tmp_dir)
 
         # Success
         r = self.ott_reservation()
@@ -432,7 +483,7 @@ class ControllersDefaultPayPal(unittest.TestCase):
         self.tmp_dir = tempfile.mkdtemp()
         not_a_dir = os.path.join(self.tmp_dir, 'file')
         open(not_a_dir, 'w').close()
-        util.set_appconfig('paypal', 'save_to_tmp_file_dir', not_a_dir)
+        self.override_appconfig('paypal', 'save_to_tmp_file_dir', not_a_dir)
 
         r = self.ott_reservation()
         body = ipn_body()
@@ -440,12 +491,192 @@ class ControllersDefaultPayPal(unittest.TestCase):
         self.assertNotIsInstance(out, HTTP, out)
         self.assertEqual(self.get_row(r).PP_transaction_code, body_var(body, 'txn_id'))
 
+    # ---------- Receiver / currency / status / amount checks
+
+    def test_wrong_receiver(self):
+        """A payment to someone else's PayPal account, with notify_url pointing at us"""
+        for name, overrides in dict(
+            both_wrong=dict(receiver_email='attacker@example.com', business='attacker@example.com'),
+            no_receiver=dict(receiver_email=None, business=None),
+            lookalike=dict(receiver_email='mail@onezoom.org.example.com', business='xmail@onezoom.org'),
+        ).items():
+            with self.subTest(name):
+                self.assert_fails_unchanged(ipn_body(**overrides))
+
+    def test_receiver_matching(self):
+        """Either receiver_email or business may match, case-insensitively"""
+        for name, overrides in dict(
+            business_only=dict(receiver_email='primary@onezoom.example.com'),
+            receiver_only=dict(business='secondary@onezoom.example.com'),
+            case=dict(receiver_email='Mail@OneZoom.org', business=None),
+        ).items():
+            with self.subTest(name):
+                r = self.ott_reservation()
+                body = ipn_body(**overrides)
+                out, urlopen = self.ipn([str(r.OTT_ID)], body)
+                self.assertNotIsInstance(out, HTTP, out)
+                self.assertEqual(self.get_row(r).PP_transaction_code, body_var(body, 'txn_id'))
+
+    def test_configured_business(self):
+        self.assertEqual(default.get_paypal_business(), 'mail@onezoom.org')
+        self.override_appconfig('paypal', 'business', 'sandbox-merchant@onezoom.example.com')
+        self.assertEqual(default.get_paypal_business(), 'sandbox-merchant@onezoom.example.com')
+        # The default address is now rejected...
+        self.assert_fails_unchanged(ipn_body())
+        # ... and the configured one accepted
+        r = self.ott_reservation()
+        body = ipn_body(receiver_email='sandbox-merchant@onezoom.example.com', business=None)
+        out, urlopen = self.ipn([str(r.OTT_ID)], body)
+        self.assertNotIsInstance(out, HTTP, out)
+
+    def test_default_business(self):
+        """With no paypal.business configured, we default to mail@onezoom.org"""
+        self.override_appconfig('paypal', 'business', None)
+        self.assertEqual(default.get_paypal_business(), 'mail@onezoom.org')
+
+    def test_wrong_currency(self):
+        for currency in ('USD', 'JPY', '', None):
+            with self.subTest(currency):
+                self.assert_fails_unchanged(ipn_body(mc_currency=currency))
+        # Even for IPNs we'd otherwise acknowledge without recording
+        for status in ('Pending', 'Refunded'):
+            with self.subTest(status):
+                self.assert_fails_unchanged(ipn_body(mc_currency='USD', payment_status=status))
+
+    def test_non_payment_status_ignored(self):
+        """
+        Refunds, reversals etc. are acknowledged (so PayPal doesn't retry them) but not recorded
+        """
+        self.tmp_dir = tempfile.mkdtemp()
+        self.override_appconfig('paypal', 'save_to_tmp_file_dir', self.tmp_dir)
+        for name, overrides in dict(
+            refunded=dict(payment_status='Refunded', mc_gross='-5.00'),
+            reversed=dict(payment_status='Reversed', mc_gross='-5.00'),
+            denied=dict(payment_status='Denied'),
+            failed=dict(payment_status='Failed'),
+            no_status=dict(payment_status=None),
+        ).items():
+            with self.subTest(name):
+                ott_r = self.ott_reservation()
+                basket_code, basket_r, _ = self.basket_reservation()
+                for args, r in (([str(ott_r.OTT_ID)], ott_r), (['basket', basket_code], basket_r)):
+                    before = self.snapshot(r)
+                    out, urlopen = self.ipn(args, ipn_body(**overrides))
+                    self.assertNotIsInstance(out, HTTP, out)
+                    self.assertEqual(self.snapshot(r), before)
+                files = self.debug_files()
+                self.assertEqual(len(files), 2)
+                for f in files:
+                    self.assertTrue(os.path.basename(f).startswith('PP_IGNORED_'), f)
+                    with open(f) as fh:
+                        self.assertIn('payment_status', json.load(fh)['__oz_ignored'])
+                    os.remove(f)
+
+    def test_pending_then_completed(self):
+        """
+        A Pending payment (e.g. an eCheck) is recorded straight away, so the reservation
+        can't expire while it clears. The later Completed IPN is acknowledged as a repeat.
+        """
+        ott_r = self.ott_reservation()
+        basket_code, basket_r, price_pence = self.basket_reservation()
+        for args, r, gross in (
+            ([str(ott_r.OTT_ID)], ott_r, '5.00'),
+            (['basket', basket_code], basket_r, "%d.%02d" % divmod(price_pence, 100)),
+        ):
+            with self.subTest(args=args):
+                txn_id = 'UTTXNPENDING%s' % uuid.uuid4().hex[:8]
+                out, urlopen = self.ipn(args, ipn_body(
+                    txn_id=txn_id, mc_gross=gross, payment_status='Pending', pending_reason='echeck'))
+                self.assertNotIsInstance(out, HTTP, out)
+                self.assertEqual(self.get_row(r).PP_transaction_code, txn_id)
+                self.assertIsNotNone(self.get_row(r).verified_paid)
+
+                before = self.snapshot(r)
+                out, urlopen = self.ipn(args, ipn_body(txn_id=txn_id, mc_gross=gross))
+                self.assertNotIsInstance(out, HTTP, out)
+                self.assertEqual(self.snapshot(r), before)
+
+    def test_ott_underpayment(self):
+        """The legacy OTT path must check the amount paid against the amount pledged"""
+        r = self.ott_reservation(user_paid=10.0)
+        for gross in ('5.00', '9.99'):
+            with self.subTest(gross):
+                before = self.snapshot(r)
+                out, urlopen = self.ipn([str(r.OTT_ID)], ipn_body(mc_gross=gross))
+                self.assertIPNFailed(out)
+                self.assertEqual(self.snapshot(r), before)
+        body = ipn_body(mc_gross='10.00')
+        out, urlopen = self.ipn([str(r.OTT_ID)], body)
+        self.assertNotIsInstance(out, HTTP, out)
+        self.assertEqual(float(self.get_row(r).verified_paid), 10.0)
+
+    def test_ott_unrounded_pledge(self):
+        """
+        A pledge with >2 decimal places (possible via a crafted POST) is checked against
+        the amount sponsor_pay() actually asked PayPal for, not a differently-rounded one
+        """
+        for user_paid in (5.055, 10.005, 7.125, 6.999):
+            with self.subTest(user_paid):
+                r = self.ott_reservation(user_paid=user_paid)
+                asked = default.pp_amount_str(user_paid)
+                body = ipn_body(mc_gross=asked)
+                out, urlopen = self.ipn([str(r.OTT_ID)], body)
+                self.assertNotIsInstance(out, HTTP, out)
+                self.assertEqual(self.get_row(r).PP_transaction_code, body_var(body, 'txn_id'))
+
+    def test_ott_pledge_changed_during_ipn(self):
+        """
+        If the reservation is re-pledged between the amount check and the update,
+        the update must not apply the payment to the new pledge
+        """
+        db = current.db
+        r = self.ott_reservation(user_paid=5.0)
+        orig_amount_str = default.pp_amount_str
+
+        def repledge(pounds):
+            # Called by the OTT path just after reading the pledge, before updating
+            db(db.reservations.id == r.id).update(
+                user_paid=50.0,
+                user_sponsor_name="UT someone else",
+                reserve_time=current.request.now + datetime.timedelta(seconds=10),
+            )
+            return orig_amount_str(pounds)
+
+        with unittest.mock.patch.object(default, 'pp_amount_str', side_effect=repledge):
+            out, urlopen = self.ipn([str(r.OTT_ID)], ipn_body(mc_gross='5.00'))
+        self.assertIPNFailed(out)
+        row = self.get_row(r)
+        self.assertIsNone(row.PP_transaction_code)
+        self.assertIsNone(row.verified_paid)
+
+    def test_amount_helpers(self):
+        self.assertEqual(default.pp_amount_str(5), '5.00')
+        self.assertEqual(default.pp_amount_str(4.35), '4.35')
+        self.assertEqual(default.pp_to_pence('4.35'), 435)
+        self.assertEqual(default.pp_to_pence('1234.5'), 123450)
+        self.assertEqual(default.pp_to_pence(default.pp_amount_str(5.055)), 505)
+
+    def test_ott_overpayment(self):
+        r = self.ott_reservation(user_paid=10.0)
+        out, urlopen = self.ipn([str(r.OTT_ID)], ipn_body(mc_gross='12.50'))
+        self.assertNotIsInstance(out, HTTP, out)
+        self.assertEqual(float(self.get_row(r).verified_paid), 12.5)
+
+    def test_ott_no_reservation(self):
+        r = self.ott_reservation()
+        r.update_record(user_sponsor_name=None)
+        before = self.snapshot(r)
+        out, urlopen = self.ipn([str(r.OTT_ID)], ipn_body())
+        self.assertIPNFailed(out)
+        self.assertEqual(self.snapshot(r), before)
+
     # ---------- Payment field parsing
 
     def test_payment_details(self):
-        details = default.pp_ipn_payment_details(Storage(txn_id=' T1 ', payment_date='d', mc_gross='4.35'))
+        ok = dict(receiver_email='mail@onezoom.org', payment_status='Completed', mc_currency='GBP')
+        details = default.pp_ipn_payment_details(Storage(txn_id=' T1 ', payment_date='d', mc_gross='4.35', **ok))
         self.assertEqual(details, dict(txn_id='T1', payment_date='d', mc_gross=4.35, mc_gross_pence=435))
-        details = default.pp_ipn_payment_details(Storage(txn_id='T1', payment_date='d', mc_gross='1234.5'))
+        details = default.pp_ipn_payment_details(Storage(txn_id='T1', payment_date='d', mc_gross='1234.5', **ok))
         self.assertEqual(details['mc_gross_pence'], 123450)
         with self.assertRaisesRegex(ValueError, 'No POST variables'):
             default.pp_ipn_payment_details(Storage())

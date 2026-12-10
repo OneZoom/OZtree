@@ -31,6 +31,9 @@ separator =
 
 [paypal]
 url        = https://www.sandbox.paypal.com
+; The PayPal account (e-mail) that sponsorship payments go to. Defaults to mail@onezoom.org.
+; IPNs for payments to any other account are rejected.
+;business = mail@onezoom.org
 ; If set to "/var/tmp" e.g, the raw data received from Paypal will be dumped here.
 save_to_tmp_file_dir =
 
