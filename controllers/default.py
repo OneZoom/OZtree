@@ -570,7 +570,7 @@ def sponsor_pay():
             form_reservation_code=result['form_reservation_code'],
         )),
         "notify_url": get_paypal_notify_url(result['OTT_ID']),
-        "amount": '{:.2f}'.format(result['user_paid']),
+        "amount": pp_amount_str(result['user_paid']),
         "currency_code": "GBP",
     }))
 
@@ -1521,10 +1521,32 @@ def pp_parse_ipn_body(raw_body):
 
 class PayPalIPNIgnored(Exception):
     """
-    A genuine IPN that doesn't represent a completed payment (e.g. Pending, Refunded).
-    We acknowledge it to PayPal (so it isn't retried) but don't record it.
+    A genuine IPN that we acknowledge to PayPal (so it isn't retried), but don't record:
+    e.g. Refunded / Reversed / Denied, or a repeat of a transaction we already recorded.
     """
     pass
+
+
+# IPN payment_status values that we record as a payment. Pending (e.g. an eCheck that
+# hasn't cleared) is recorded straight away, as it always has been: if we waited for the
+# Completed IPN (often days later), the unpaid reservation would expire in the meantime,
+# losing the sponsor's details or crediting the payment to a later reservation of the
+# same leaf. The later Completed IPN for the same txn_id is then acknowledged as a repeat.
+PP_RECORDED_STATUSES = ('Completed', 'Pending')
+
+
+def pp_amount_str(pounds):
+    """The amount string we send to PayPal for a donation of (pounds)"""
+    return '{:.2f}'.format(pounds)
+
+
+def pp_to_pence(amount):
+    """
+    Convert a decimal amount in pounds (e.g. a Decimal or the string "4.35") to an
+    integer number of pence, without float rounding (int(float("4.35") * 100) == 434)
+    """
+    import decimal
+    return int((decimal.Decimal(amount) * 100).to_integral_value(rounding=decimal.ROUND_HALF_UP))
 
 
 def pp_ipn_payment_details(ipn_vars):
@@ -1559,14 +1581,14 @@ def pp_ipn_payment_details(ipn_vars):
         raise ValueError("IPN payment was not made to %s: receiver_email=%r, business=%r" % (
             our_business, *recipients))
 
-    # Pending / Refunded / Reversed etc. aren't payments we should record. NB: Check this
-    # before mc_gross, as refunds / reversals have a negative mc_gross
-    payment_status = ipn_vars.get('payment_status')
-    if payment_status != 'Completed':
-        raise PayPalIPNIgnored("Ignoring IPN with payment_status %r" % payment_status)
-
     if ipn_vars.get('mc_currency') != 'GBP':
         raise ValueError("IPN payment is not in GBP: %r" % ipn_vars.get('mc_currency'))
+
+    # Refunded / Reversed / Denied etc. aren't payments we should record. NB: Check this
+    # before mc_gross, as refunds / reversals have a negative mc_gross
+    payment_status = ipn_vars.get('payment_status')
+    if payment_status not in PP_RECORDED_STATUSES:
+        raise PayPalIPNIgnored("Ignoring IPN with payment_status %r" % payment_status)
 
     txn_id = required_str('txn_id')
     payment_date = required_str('payment_date')
@@ -1582,8 +1604,7 @@ def pp_ipn_payment_details(ipn_vars):
         txn_id=txn_id,
         payment_date=payment_date,
         mc_gross=float(mc_gross),
-        # Avoid float rounding, e.g. int(float("4.35") * 100) == 434
-        mc_gross_pence=int((mc_gross * 100).to_integral_value(rounding=decimal.ROUND_HALF_UP)),
+        mc_gross_pence=pp_to_pence(mc_gross),
     )
 
 
@@ -1647,14 +1668,28 @@ def pp_process_post():
                                  (db.reservations.user_paid > 4.5)
                                 )
 
+            if db(
+                (db.reservations.OTT_ID == OTT_ID_Varin) &
+                (db.reservations.PP_transaction_code == payment['txn_id'])
+            ).count() > 0:
+                # A retry, or the Completed IPN following a Pending one we've already recorded
+                raise PayPalIPNIgnored("Transaction %s already recorded" % payment['txn_id'])
+
             #it must be the case that this row exists in the db and that it has at a minimum a
             # user_sponsor_name and a user_paid > £4.50
-            pledged = db(reservation_query).select(db.reservations.user_paid).first()
+            pledged = db(reservation_query).select(
+                db.reservations.id, db.reservations.reserve_time, db.reservations.user_paid).first()
             if pledged is None:
                 raise NameError('No reservation for this OTT with a sponsor name and user_paid > 4.5')
-            if payment['mc_gross_pence'] < round(pledged.user_paid * 100):
-                raise ValueError("Paid %s, less than the pledged %.2f" % (payment['mc_gross'], pledged.user_paid))
+            # Compare with exactly the amount sponsor_pay() asked PayPal for
+            pledged_str = pp_amount_str(pledged.user_paid)
+            if payment['mc_gross_pence'] < pp_to_pence(pledged_str):
+                raise ValueError("Paid %s, less than the pledged %s" % (payment['mc_gross'], pledged_str))
             updated = db(reservation_query &
+                         # Only update the reservation (and pledge) we just checked the amount against
+                         (db.reservations.id == pledged.id) &
+                         (db.reservations.reserve_time == pledged.reserve_time) &
+                         (db.reservations.user_paid == pledged.user_paid) &
                          #check the fields we are about to update are null (if not, this could be malicious)
                          # JL: PayPal says that a replay from the server is something you should expect, so not necessarily true
                          (db.reservations.PP_first_name == None) &
