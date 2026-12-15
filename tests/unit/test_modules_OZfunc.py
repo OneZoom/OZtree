@@ -127,8 +127,7 @@ if __name__ == '__main__':
 
     if current.globalenv['is_testing'] != True:
         raise RuntimeError("Do not run tests in production environments, ensure is_testing = true")
-    suite = unittest.TestSuite()
-    suite.addTest(unittest.makeSuite(TestNodeInfo))
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestNodeInfo)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if not result.wasSuccessful():
         sys.exit(1)

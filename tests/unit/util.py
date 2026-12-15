@@ -1,4 +1,5 @@
 import datetime
+import io
 import os.path
 import uuid
 import random
@@ -24,10 +25,28 @@ def grunt_path():
     raise RuntimeError("Cannot find grunt executable")
 
 
-def call_controller(module, endpoint, vars={}, args=[], method=None, username=None, content_type=None, get_vars=None, post_vars=None):
-    """Set up a semi-sane request environment, call a controller endpoint"""
+def call_controller(module, endpoint, vars={}, args=[], method=None, username=None, content_type=None, get_vars=None, post_vars=None, body=None, query_string=None):
+    """
+    Set up a semi-sane request environment, call a controller endpoint
+
+    If (body) (bytes) is given, it is supplied as a raw WSGI input stream, so that
+    web2py parses request.post_vars / request.vars from it lazily, as it would for a
+    real request. (query_string) similarly sets the raw GET query string.
+    """
     # Create request for given params
-    current.request = Request(dict())
+    env = dict()
+    if body is not None or query_string is not None:
+        # Emulate the WSGI environment, upper-case keys as passed in, lower-case as rewritten by gluon.rewrite
+        if body is not None:
+            env['wsgi.input'] = io.BytesIO(body)
+            env['CONTENT_LENGTH'] = env['content_length'] = str(len(body))
+        if content_type:
+            env['CONTENT_TYPE'] = env['content_type'] = content_type
+        if method:
+            env['REQUEST_METHOD'] = env['request_method'] = method
+        if query_string is not None:
+            env['QUERY_STRING'] = env['query_string'] = query_string
+    current.request = Request(env)
     if get_vars is not None:
         current.request._get_vars = Storage(get_vars)
     if post_vars is not None:

@@ -1094,8 +1094,7 @@ class TestControllersTour(unittest.TestCase):
 if __name__ == '__main__':
     import sys
 
-    suite = unittest.TestSuite()
-    suite.addTest(unittest.makeSuite(TestControllersTour))
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestControllersTour)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if not result.wasSuccessful():
         sys.exit(1)

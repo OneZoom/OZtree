@@ -1468,6 +1468,62 @@ def list_sponsorable_children():
         )
 
 
+def pp_read_raw_body(body):
+    """
+    Return the raw bytes of the request body stream (body), leaving it rewound.
+    NB: Takes an argument so web2py doesn't expose this as a URL.
+
+    web2py parses POST variables lazily (on first access to request.post_vars or
+    request.vars) by reading from the body stream's *current* position, and only
+    rewinds it afterwards. So if we read the body first and leave it at EOF, the
+    POST variables will silently come out empty. We therefore rewind before and
+    after reading.
+    """
+    body.seek(0)
+    raw_body = body.read()
+    body.seek(0)
+    return raw_body
+
+
+def pp_ipn_payment_details(ipn_vars):
+    """
+    Validate the payment fields of a PayPal IPN, as parsed from the (verified) POST body.
+    Raise ValueError if any required field is missing or invalid, so that we never
+    mark a reservation as paid with NULL payment details.
+
+    Returns a dict containing the cleaned values of txn_id, payment_date,
+    mc_gross (as a float) and mc_gross_pence (as an int).
+    """
+    import decimal
+
+    if not ipn_vars:
+        raise ValueError("No POST variables could be parsed from the IPN body")
+
+    def required_str(name):
+        val = ipn_vars.get(name)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError("IPN field %s is missing, empty or repeated: %r" % (name, val))
+        return val.strip()
+
+    txn_id = required_str('txn_id')
+    payment_date = required_str('payment_date')
+    mc_gross_str = required_str('mc_gross')
+    try:
+        mc_gross = decimal.Decimal(mc_gross_str)
+    except decimal.InvalidOperation:
+        raise ValueError("IPN field mc_gross is not a number: %r" % mc_gross_str)
+    if not mc_gross.is_finite() or mc_gross <= 0:
+        raise ValueError("IPN field mc_gross is not a positive amount: %r" % mc_gross_str)
+
+    return dict(
+        txn_id=txn_id,
+        payment_date=payment_date,
+        mc_gross=float(mc_gross),
+        # Avoid float rounding, e.g. int(float("4.35") * 100) == 434
+        mc_gross_pence=int((mc_gross * 100).to_integral_value(rounding=decimal.ROUND_HALF_UP)),
+    )
+
+
 def pp_process_post():
     """
     Only visited by paypal, to confirm the payment has been made. For debugging problems, see
@@ -1478,17 +1534,16 @@ def pp_process_post():
     
     If called with no args, return nothing, so as not to excite interest
     """
-    import urllib
-
     if len(request.args) == 0:
         return {}
     try:
-        # Make sure this request came from paypal
+        # Make sure this request came from paypal, by sending back the exact bytes we
+        # received. Don't reconstruct from parsed vars: PayPal needs the original encoding.
+        raw_body = pp_read_raw_body(request.body)
         paypal_url = get_paypal_url().replace('//www', '//ipnpb')
         paypal_resp = urllib.request.urlopen(urllib.request.Request(
             paypal_url + '/cgi-bin/webscr',
-            # NB: Web2Py guarantees that the request body has been rewound for us
-            b"cmd=_notify-validate&" + request.body.read(),
+            b"cmd=_notify-validate&" + raw_body,
             headers={
                 'content-type': 'application/x-www-form-urlencoded',
             }))
@@ -1498,19 +1553,26 @@ def pp_process_post():
         if paypal_resp != 'VERIFIED':
             raise ValueError("Invalid IPN response: %s" % paypal_resp)
 
+        # Only trust variables from the body PayPal just verified, not request.vars,
+        # which would also include (unverified) query-string parameters.
+        ipn_vars = request.post_vars
+        payment = pp_ipn_payment_details(ipn_vars)
+
         # Decide whether to use basket mode or OTT mode
         if request.args[0] == 'basket':
-            reservation_confirm_payment(request.args[1], int(float(request.vars.mc_gross) * 100), dict(
-                sale_time=request.vars.get('payment_date'),
-                PP_first_name=request.vars.get('first_name'),
-                PP_second_name=request.vars.get('last_name'),
-                PP_town=", ".join([t for t in [request.vars.get('address_city'), request.vars.get('address_state')] if t]),
-                PP_country=request.vars.get('address_country'),
-                PP_e_mail=request.vars.get('payer_email'),
-                PP_transaction_code=request.vars.get('txn_id'),
+            if len(request.args) < 2 or not request.args[1]:
+                raise ValueError("No basket code given")
+            reservation_confirm_payment(request.args[1], payment['mc_gross_pence'], dict(
+                sale_time=payment['payment_date'],
+                PP_first_name=ipn_vars.get('first_name'),
+                PP_second_name=ipn_vars.get('last_name'),
+                PP_town=", ".join([t for t in [ipn_vars.get('address_city'), ipn_vars.get('address_state')] if t]),
+                PP_country=ipn_vars.get('address_country'),
+                PP_e_mail=ipn_vars.get('payer_email'),
+                PP_transaction_code=payment['txn_id'],
                 # NB: These get cleared if user_giftaid isn't set
-                PP_house_and_street=request.vars.get('address_street'),
-                PP_postcode=request.vars.get('address_zip'),
+                PP_house_and_street=ipn_vars.get('address_street'),
+                PP_postcode=ipn_vars.get('address_zip'),
             ))
         else:
             OTT_ID_Varin = int(request.args[0])
@@ -1523,10 +1585,6 @@ def pp_process_post():
 
             #it must be the case that this row exists in the db and that it has at a minimum a
             # user_sponsor_name and a user_paid > £4.50
-            try:
-                paid = float(request.vars.mc_gross)
-            except:
-                paid = None
             updated = db(reservation_query &
                          #check the fields we are about to update are null (if not, this could be malicious)
                          # JL: PayPal says that a replay from the server is something you should expect, so not necessarily true
@@ -1538,48 +1596,63 @@ def pp_process_post():
                          (db.reservations.verified_paid == None) &
                          ((db.reservations.PP_transaction_code == None) | (db.reservations.PP_transaction_code == 'reserved')) &
                          (db.reservations.sale_time == None)
-                        ).update(PP_first_name = request.vars.get('first_name'),
-                                 PP_second_name = request.vars.get('last_name'),
-                                 PP_town = ", ".join([t for t in [request.vars.get('address_city'), request.vars.get('address_state')] if t]),
-                                 PP_country = request.vars.get('address_country'),
-                                 PP_e_mail = request.vars.get('payer_email'),
-                                 verified_paid = paid,
-                                 PP_transaction_code = request.vars.get('txn_id'),
+                        ).update(PP_first_name = ipn_vars.get('first_name'),
+                                 PP_second_name = ipn_vars.get('last_name'),
+                                 PP_town = ", ".join([t for t in [ipn_vars.get('address_city'), ipn_vars.get('address_state')] if t]),
+                                 PP_country = ipn_vars.get('address_country'),
+                                 PP_e_mail = ipn_vars.get('payer_email'),
+                                 verified_paid = payment['mc_gross'],
+                                 PP_transaction_code = payment['txn_id'],
                                  sponsorship_ends = request.now + datetime.timedelta(days=365*4+1),  ## 4 Years
-                                 sale_time = request.vars.get('payment_date')
+                                 sale_time = payment['payment_date'],
                                 )
             if not updated:
                 raise NameError('No row updated: some details may already be filled out, or the OTT/name/paid may be invalid')
         err = None
     except Exception as e:
         err = e
-    if myconf.take('paypal.save_to_tmp_file_dir'):
-        import os
-        import time
-        error_dir = myconf.take('paypal.save_to_tmp_file_dir')
-        os.makedirs(error_dir, exist_ok=True)
-
-        with open(
-            os.path.join(
-                error_dir,
-                "{}{}_paypal_OTT{}_{}.json".format(
-                    "PP_" if err is None else "PP_ERROR_",
-                    "".join([char if char.isalnum() else "_" for char in request.env.http_host]),
-                    '_'.join(request.args),
-                    int(round(time.time() * 1000)))),
-                "w") as json_file:
-            out = request.vars.copy()
-            request.body.seek(0)
-            out['__request_body'] = request.body.read().decode('utf-8')
-            if err:
-                import traceback
-                out['__oz_error'] = str(err)
-                out['__oz_traceback'] = traceback.format_exception(None, err, err.__traceback__)
-            json_file.write(json.dumps(out, indent=2))
+    debug_dir = myconf.get('paypal.save_to_tmp_file_dir', None)
+    if debug_dir:
+        # Failure to write debug info should not change the response we give to PayPal
+        try:
+            pp_save_debug_file(debug_dir, err)
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).exception("Could not save PayPal debug file: %s", e)
     if err:
         raise HTTP(400, err) #should flag up to PP that there is a problem with this transaction
     else:
-        return(dict(vars=request.vars, args=request.args))
+        return(dict(vars=request.post_vars, args=request.args))
+
+
+def pp_save_debug_file(error_dir, err):
+    """Dump the parsed and raw PayPal IPN request (plus any error) to a JSON file in error_dir"""
+    import os
+    import time
+    import traceback
+
+    os.makedirs(error_dir, exist_ok=True)
+    with open(
+        os.path.join(
+            error_dir,
+            "{}{}_paypal_OTT{}_{}.json".format(
+                "PP_" if err is None else "PP_ERROR_",
+                "".join([char if char.isalnum() else "_" for char in (request.env.http_host or "")]),
+                '_'.join(request.args),
+                int(round(time.time() * 1000)))),
+            "w") as json_file:
+        out = {}
+        try:
+            out.update(request.post_vars)
+        except Exception as e:
+            out['__oz_post_vars_error'] = str(e)
+        if request.get_vars:
+            out['__get_vars'] = dict(request.get_vars)
+        out['__request_body'] = pp_read_raw_body(request.body).decode('utf-8', errors='replace')
+        if err:
+            out['__oz_error'] = str(err)
+            out['__oz_traceback'] = traceback.format_exception(None, err, err.__traceback__)
+        json_file.write(json.dumps(out, indent=2, default=str))
 
 """ Controllers for language file export """
 
